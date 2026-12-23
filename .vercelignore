@@ -1,0 +1,7 @@
+# Never upload local secrets to Vercel — they are provided via the
+# project's Environment Variables instead.
+.env
+.env.*
+!.env.example
+.vercelignore
+*.log
