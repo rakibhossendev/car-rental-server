@@ -67,12 +67,19 @@ export const paymentService = {
             throw new AppError(400, `Invalid webhook signature: ${error.message}`);
         }
 
-        if (event.type !== "checkout.session.completed") {
-            return { received: true };
+        switch (event.type) {
+            case "checkout.session.completed":
+                return paymentService.handleCheckoutSessionCompleted(event.data.object);
+            case "payment_intent.succeeded":
+                return paymentService.handlePaymentIntentSucceeded(event.data.object);
+            case "payment_intent.payment_failed":
+                return paymentService.handlePaymentIntentFailed(event.data.object);
+            default:
+                return { received: true };
         }
+    },
 
-        const session = event.data.object;
-
+    async handleCheckoutSessionCompleted(session) {
         if (session.payment_status !== "paid") {
             return { received: true, message: "Payment is not completed" };
         }
@@ -127,6 +134,109 @@ export const paymentService = {
             });
 
             return { received: true, message: "Payment processed successfully" };
+        } finally {
+            await dbSession.endSession();
+        }
+    },
+
+    async handlePaymentIntentSucceeded(paymentIntent) {
+        const bookingId = paymentIntent.metadata?.bookingId;
+        if (!bookingId) {
+            // Not created by our checkout flow — acknowledge without side effects
+            return { received: true, message: "Payment intent is not linked to a booking" };
+        }
+        if (!ObjectId.isValid(bookingId)) {
+            throw new AppError(400, "Invalid booking ID in webhook metadata");
+        }
+
+        const dbSession = client.startSession();
+        try {
+            await dbSession.withTransaction(async () => {
+                const booking = await bookingRepository.findBookingById(bookingId, dbSession);
+                if (!booking) {
+                    throw new AppError(404, "Booking not found");
+                }
+
+                // Idempotency: skip if already paid (duplicate event, or
+                // checkout.session.completed already confirmed this booking)
+                if (booking.paymentStatus === PAYMENT_STATUS.PAID) {
+                    return;
+                }
+
+                // Re-verify no confirmed/active booking overlaps these dates before confirming
+                const overlapping = await bookingRepository.findOverlappingBookings(
+                    booking.carId,
+                    booking.pickupDate,
+                    booking.returnDate,
+                    { excludeBookingId: booking._id.toString(), session: dbSession }
+                );
+
+                if (overlapping.length > 0) {
+                    throw new AppError(409, "Car was booked for overlapping dates by another confirmed reservation");
+                }
+
+                await bookingRepository.markBookingPaidAndConfirmed(booking._id, dbSession);
+
+                // The checkout session id is stored on the booking at session
+                // creation and is the unique key of the payments collection.
+                if (booking.stripeSessionId) {
+                    await paymentRepository.upsertPaymentBySessionId(
+                        booking.stripeSessionId,
+                        {
+                            bookingId: booking._id,
+                            carId: booking.carId,
+                            userEmail: booking.userEmail,
+                            stripeSessionId: booking.stripeSessionId,
+                            transactionId: paymentIntent.id,
+                            amount: paymentIntent.amount / 100,
+                            currency: paymentIntent.currency,
+                            paymentStatus: PAYMENT_STATUS.PAID,
+                            createdAt: new Date(),
+                        },
+                        dbSession
+                    );
+                }
+            });
+
+            return { received: true, message: "Payment processed successfully" };
+        } finally {
+            await dbSession.endSession();
+        }
+    },
+
+    async handlePaymentIntentFailed(paymentIntent) {
+        const bookingId = paymentIntent.metadata?.bookingId;
+        if (!bookingId) {
+            // Not created by our checkout flow — acknowledge without side effects
+            return { received: true, message: "Payment intent is not linked to a booking" };
+        }
+        if (!ObjectId.isValid(bookingId)) {
+            throw new AppError(400, "Invalid booking ID in webhook metadata");
+        }
+
+        const dbSession = client.startSession();
+        try {
+            await dbSession.withTransaction(async () => {
+                const booking = await bookingRepository.findBookingById(bookingId, dbSession);
+                if (!booking) {
+                    throw new AppError(404, "Booking not found");
+                }
+
+                // Never regress a paid booking (Stripe can emit a failure for an
+                // earlier payment attempt of the same checkout session)
+                if (booking.paymentStatus === PAYMENT_STATUS.PAID) {
+                    return;
+                }
+
+                // Marks paymentStatus "Failed" only while not Paid; a later
+                // successful attempt can still upgrade the booking. No payments
+                // record is written here: the payments collection is keyed by
+                // stripeSessionId (setOnInsert), so a Failed record would make
+                // the eventual Paid upsert a silent no-op.
+                await bookingRepository.markBookingPaymentFailed(booking._id, dbSession);
+            });
+
+            return { received: true, message: "Payment failure recorded" };
         } finally {
             await dbSession.endSession();
         }

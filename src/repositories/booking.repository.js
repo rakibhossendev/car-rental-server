@@ -86,6 +86,23 @@ export const bookingRepository = {
         );
     },
 
+    async markBookingPaymentFailed(bookingId, session = undefined) {
+        const options = session ? { session } : {};
+        return bookings.updateOne(
+            {
+                _id: typeof bookingId === "string" ? new ObjectId(bookingId) : bookingId,
+                paymentStatus: { $ne: PAYMENT_STATUS.PAID },
+            },
+            {
+                $set: {
+                    paymentStatus: PAYMENT_STATUS.FAILED,
+                    updatedAt: new Date(),
+                },
+            },
+            options
+        );
+    },
+
     async updateBookingStatus(bookingId, bookingStatus) {
         if (!ObjectId.isValid(bookingId)) return null;
         const result = await bookings.updateOne(

@@ -24,7 +24,10 @@ app.use(morgan("dev"));
 
 // Stripe Webhook requires the raw request body for signature verification;
 // must be mounted before express.json().
+// Both paths serve the same webhook handler: the legacy path and the
+// Stripe Dashboard endpoint (POST /api/webhooks/stripe).
 app.use("/api/payments/webhook", express.raw({ type: "application/json" }), webhookRouter);
+app.use("/api/webhooks/stripe", express.raw({ type: "application/json" }), webhookRouter);
 
 app.use(express.json());
 
